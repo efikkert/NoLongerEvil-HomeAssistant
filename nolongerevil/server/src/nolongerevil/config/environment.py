@@ -144,6 +144,14 @@ class Settings(BaseSettings):
         default="homeassistant",
         description="Home Assistant MQTT discovery prefix",
     )
+    mqtt_raw_command_allowlist: str = Field(
+        default="*",
+        description=(
+            "Comma-separated <bucket>.<field> entries that raw MQTT writes "
+            "(<prefix>/<serial>/<bucket>/<field>/set) may change; '*' allows all, "
+            "empty disables raw writes"
+        ),
+    )
 
     @property
     def mqtt_broker_url(self) -> str | None:

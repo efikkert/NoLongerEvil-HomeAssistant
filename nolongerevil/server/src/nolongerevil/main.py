@@ -72,6 +72,7 @@ async def initialize_mqtt_config(storage: SQLModelService) -> None:
         "discoveryPrefix": settings.mqtt_discovery_prefix,
         "publishRaw": True,
         "homeAssistantDiscovery": True,
+        "rawCommandAllowlist": settings.mqtt_raw_command_allowlist,
     }
 
     # Add credentials if provided

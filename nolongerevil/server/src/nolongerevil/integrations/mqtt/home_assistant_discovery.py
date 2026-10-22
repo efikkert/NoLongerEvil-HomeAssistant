@@ -233,16 +233,43 @@ def build_fan_binary_sensor_discovery(serial: str, topic_prefix: str) -> dict[st
 
 
 def build_leaf_binary_sensor_discovery(serial: str, topic_prefix: str) -> dict[str, Any]:
-    """Build Home Assistant discovery payload for leaf (eco) binary sensor."""
+    """Build Home Assistant discovery payload for the leaf binary sensor.
+
+    The leaf is the energy-saving icon, not Eco mode (see the eco_mode sensor),
+    so it is named "Leaf" rather than "Eco Mode".
+    """
     return {
         "unique_id": f"nolongerevil_{serial}_leaf",
-        "name": "Eco Mode",
+        "name": "Leaf",
+        "icon": "mdi:leaf",
         "default_entity_id": f"binary_sensor.nest_{serial}_leaf",
         "device": {"identifiers": [f"nolongerevil_{serial}"]},
         "state_topic": f"{topic_prefix}/{serial}/ha/eco",
         "payload_on": "true",
         "payload_off": "false",
         "device_class": "power",
+        "availability": {
+            "topic": f"{topic_prefix}/{serial}/availability",
+            "payload_available": "online",
+            "payload_not_available": "offline",
+        },
+        "qos": 0,
+    }
+
+
+def build_eco_mode_sensor_discovery(serial: str, topic_prefix: str) -> dict[str, Any]:
+    """Build Home Assistant discovery payload for the Eco mode sensor.
+
+    State is device.eco.mode: schedule, auto-eco (the thermostat's own
+    auto-away) or manual-eco.
+    """
+    return {
+        "unique_id": f"nolongerevil_{serial}_eco_mode",
+        "name": "Eco",
+        "default_entity_id": f"sensor.nest_{serial}_eco_mode",
+        "device": {"identifiers": [f"nolongerevil_{serial}"]},
+        "state_topic": f"{topic_prefix}/{serial}/ha/eco_mode",
+        "icon": "mdi:leaf",
         "availability": {
             "topic": f"{topic_prefix}/{serial}/availability",
             "payload_available": "online",
@@ -578,6 +605,11 @@ def get_all_discovery_configs(
     leaf_payload = build_leaf_binary_sensor_discovery(serial, topic_prefix)
     configs.append((leaf_topic, leaf_payload))
 
+    # Eco mode sensor
+    eco_mode_topic = f"{discovery_prefix}/sensor/nest_{serial}/eco_mode/config"
+    eco_mode_payload = build_eco_mode_sensor_discovery(serial, topic_prefix)
+    configs.append((eco_mode_topic, eco_mode_payload))
+
     # Battery sensor
     battery_topic = f"{discovery_prefix}/sensor/nest_{serial}/battery/config"
     battery_payload = build_battery_sensor_discovery(serial, topic_prefix)
@@ -669,6 +701,7 @@ def get_discovery_removal_topics(
         f"{discovery_prefix}/binary_sensor/nest_{serial}/occupancy/config",
         f"{discovery_prefix}/binary_sensor/nest_{serial}/fan/config",
         f"{discovery_prefix}/binary_sensor/nest_{serial}/leaf/config",
+        f"{discovery_prefix}/sensor/nest_{serial}/eco_mode/config",
         f"{discovery_prefix}/sensor/nest_{serial}/rssi/config",
         f"{discovery_prefix}/binary_sensor/nest_{serial}/filter_replacement/config",
         f"{discovery_prefix}/sensor/nest_{serial}/filter_runtime/config",

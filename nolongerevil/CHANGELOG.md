@@ -2,6 +2,33 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.0.8.1] - Oct 22, 2026 (efikkert fork)
+
+### Eco and auto-away show up in Home Assistant
+
+The thermostat card now shows what the Nest is actually doing in Eco, and its preset ends Eco. Tested against a Nest Learning Thermostat on firmware 5.9.4-5 that syncs no structure bucket.
+
+### Changed
+
+- **Preset follows the device's Eco state**: `auto-eco` (the thermostat's own auto-away) reads as **away**, `manual-eco` as **eco**, `schedule` as **home**. Before, auto-eco read as home while the device held its Eco temperature.
+- **Preset commands write `device.eco`** (new `set_eco_mode` command): **home** ends any Eco, including auto-eco. **away** and **eco** start manual Eco. Presets no longer write `structure.manual_eco_all`, which has no effect on a device that never syncs a structure bucket.
+- **Target shows the Eco temperature during Eco** (`away_temperature_low`/`high`), not the schedule target the device is ignoring.
+- **Setting a temperature during Eco ends Eco first**, so the new target takes effect instead of being silently overridden.
+- **Occupancy reads `shared.auto_away`** (non-zero = away). It used to read device fields that never changed.
+- **"Eco Mode" binary sensor renamed "Leaf"**: it was always the leaf icon, not Eco.
+- **Time to Target publishes 0** when the target is reached, instead of sticking at the last value.
+
+### Added
+
+- **Eco sensor** (`sensor.nest_<serial>_eco_mode`): schedule / auto-eco / manual-eco.
+- **`raw_command_allowlist` option**: raw MQTT writes (`<prefix>/<serial>/<bucket>/<field>/set`) are limited to the listed `<bucket>.<field>` entries. Default `device.eco`; `*` restores the old allow-everything behavior; empty turns raw writes off. Unrestricted writes could reach fields like `device.auto_away_reset`, which wipes the thermostat's Auto-Away learning.
+
+### Internal
+
+- The server is vendored in `nolongerevil/server` (at upstream `bca8781`) instead of a submodule, so the fork's patches are what the Supervisor builds.
+
+---
+
 ## [0.0.8] - Mar 31, 2026
 
 ### Network Scanner and Device Credentials

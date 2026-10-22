@@ -1,5 +1,13 @@
 # NoLongerEvil Home Assistant Add-on
 
+> **This is a fork** of [codykociemba/NoLongerEvil-HomeAssistant](https://github.com/codykociemba/NoLongerEvil-HomeAssistant).
+> It makes the thermostat entity report the Nest's Eco state and auto-away: the preset reads away/eco, the
+> target is the Eco temperature, and choosing "home" ends Eco. It also limits raw MQTT writes. The server
+> is vendored in `nolongerevil/server` rather than pulled in as a submodule. See
+> [`nolongerevil/CHANGELOG.md`](nolongerevil/CHANGELOG.md) (0.0.8.1). To use it, add
+> `https://github.com/efikkert/NoLongerEvil-HomeAssistant` as an add-on repository. Never run it alongside
+> the upstream add-on: both publish to the same MQTT topics.
+
 [![Build Status](https://github.com/codykociemba/NoLongerEvil-HomeAssistant/actions/workflows/build.yaml/badge.svg)](https://github.com/codykociemba/NoLongerEvil-HomeAssistant/actions/workflows/build.yaml)
 [![License](https://img.shields.io/github/license/codykociemba/NoLongerEvil-HomeAssistant)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/codykociemba/NoLongerEvil-HomeAssistant)](https://github.com/codykociemba/NoLongerEvil-HomeAssistant/releases/latest)

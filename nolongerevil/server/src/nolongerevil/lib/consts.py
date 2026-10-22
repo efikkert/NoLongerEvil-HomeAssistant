@@ -86,6 +86,7 @@ class NestEcoMode(StrEnum):
     """Nest eco mode values."""
 
     MANUAL = "manual-eco"
+    AUTO = "auto-eco"
     SCHEDULE = "schedule"
 
 

@@ -9,14 +9,20 @@ from nolongerevil.integrations.mqtt.helpers import (
     fahrenheit_to_celsius,
     format_temperature,
     get_device_name,
+    get_eco_mode,
     get_fan_mode,
     get_preset_mode,
+    get_target_temperatures,
     ha_mode_to_nest,
     is_device_away,
     is_eco_active,
+    is_eco_mode_active,
     is_fan_running,
+    is_raw_command_allowed,
     nest_mode_to_ha,
+    parse_raw_command_allowlist,
 )
+from nolongerevil.lib.consts import HaMode
 
 
 class TestTemperatureConversions:
@@ -222,9 +228,16 @@ class TestGetPresetMode:
         """Test that eco is returned with eco.mode=manual-eco."""
         assert get_preset_mode({"eco": {"mode": "manual-eco"}}, {}) == "eco"
 
-    def test_auto_eco_does_not_trigger_eco_preset(self):
-        """Test that auto-eco (away-triggered) doesn't show as ECO preset."""
-        assert get_preset_mode({"eco": {"mode": "auto-eco"}}, {}) == "home"
+    def test_auto_eco_shows_away(self):
+        """Test that auto-eco (the thermostat's own auto-away) shows as AWAY.
+
+        The device holds its Eco temperature in auto-eco, so "home" was wrong.
+        """
+        assert get_preset_mode({"eco": {"mode": "auto-eco"}}, {}) == "away"
+
+    def test_auto_eco_shows_away_without_structure_bucket(self):
+        """Test that auto-eco reads AWAY on devices that sync no structure bucket."""
+        assert get_preset_mode({"eco": {"mode": "auto-eco"}}, {}, None) == "away"
 
     def test_manual_eco_with_structure_shows_away(self):
         """Test that manual_eco_all=true shows AWAY, not ECO."""
@@ -377,3 +390,181 @@ class TestBooleanStateChecks:
     def test_is_eco_active_eco_not_dict(self):
         """Test is_eco_active when eco is not a dict."""
         assert is_eco_active({"eco": "not_a_dict"}) is False
+
+
+class TestIsDeviceAwaySharedBucket:
+    """Tests for is_device_away reading the thermostat's shared.auto_away."""
+
+    def test_shared_auto_away_one_is_away(self):
+        """Test shared.auto_away=1 (firmware 5.9.4-5 away value) reads as away."""
+        assert is_device_away({}, {"auto_away": 1}) is True
+
+    def test_shared_auto_away_zero_is_home(self):
+        """Test shared.auto_away=0 reads as home."""
+        assert is_device_away({}, {"auto_away": 0}) is False
+
+    def test_shared_auto_away_two_is_away(self):
+        """Test any non-zero shared.auto_away reads as away."""
+        assert is_device_away({}, {"auto_away": 2}) is True
+
+    def test_device_fallback_still_works(self):
+        """Test device.auto_away is still honored when shared has none."""
+        assert is_device_away({"auto_away": 1}, {}) is True
+
+
+class TestEcoMode:
+    """Tests for get_eco_mode and is_eco_mode_active."""
+
+    def test_get_eco_mode_values(self):
+        """Test each Eco mode the firmware reports is returned as-is."""
+        for mode in ("schedule", "auto-eco", "manual-eco"):
+            assert get_eco_mode({"eco": {"mode": mode}}) == mode
+
+    def test_get_eco_mode_missing(self):
+        """Test None when the device has not reported an Eco state."""
+        assert get_eco_mode({}) is None
+        assert get_eco_mode({"eco": "not_a_dict"}) is None
+        assert get_eco_mode({"eco": {"leaf": True}}) is None
+
+    def test_eco_mode_active(self):
+        """Test auto-eco and manual-eco count as Eco; schedule does not."""
+        assert is_eco_mode_active({"eco": {"mode": "auto-eco"}}) is True
+        assert is_eco_mode_active({"eco": {"mode": "manual-eco"}}) is True
+        assert is_eco_mode_active({"eco": {"mode": "schedule"}}) is False
+        assert is_eco_mode_active({}) is False
+
+    def test_leaf_is_not_eco_mode(self):
+        """Test the leaf flag alone is not Eco mode."""
+        assert is_eco_mode_active({"leaf": True}) is False
+
+
+class TestGetTargetTemperatures:
+    """Tests for get_target_temperatures (published target honors Eco)."""
+
+    SHARED = {
+        "target_temperature": 21.1111,
+        "target_temperature_low": 20.0,
+        "target_temperature_high": 24.0,
+    }
+    ECO_DEVICE = {
+        "eco": {"mode": "auto-eco", "touched_by": 1},
+        "away_temperature_low": 17.77776,
+        "away_temperature_high": 26.66663,
+        "away_temperature_low_enabled": True,
+        "away_temperature_high_enabled": True,
+    }
+
+    def test_schedule_returns_shared_targets(self):
+        """Test outside Eco the shared targets pass through unchanged."""
+        device = {**self.ECO_DEVICE, "eco": {"mode": "schedule"}}
+        targets = get_target_temperatures(device, self.SHARED, HaMode.HEAT)
+        assert targets == self.SHARED
+
+    def test_heat_in_eco_uses_eco_low(self):
+        """Test heat mode in Eco reports the Eco heat bound."""
+        targets = get_target_temperatures(self.ECO_DEVICE, self.SHARED, HaMode.HEAT)
+        assert targets["target_temperature"] == 17.77776
+
+    def test_cool_in_eco_uses_eco_high(self):
+        """Test cool mode in Eco reports the Eco cool bound."""
+        targets = get_target_temperatures(self.ECO_DEVICE, self.SHARED, HaMode.COOL)
+        assert targets["target_temperature"] == 26.66663
+
+    def test_heat_cool_in_eco_uses_both_bounds(self):
+        """Test heat_cool in Eco reports both Eco bounds."""
+        targets = get_target_temperatures(self.ECO_DEVICE, self.SHARED, HaMode.HEAT_COOL)
+        assert targets["target_temperature_low"] == 17.77776
+        assert targets["target_temperature_high"] == 26.66663
+
+    def test_manual_eco_behaves_like_auto_eco(self):
+        """Test manual-eco uses the Eco bounds too."""
+        device = {**self.ECO_DEVICE, "eco": {"mode": "manual-eco"}}
+        targets = get_target_temperatures(device, self.SHARED, HaMode.HEAT)
+        assert targets["target_temperature"] == 17.77776
+
+    def test_disabled_eco_bound_falls_back_to_shared(self):
+        """Test a disabled Eco bound leaves the shared target in place."""
+        device = {**self.ECO_DEVICE, "away_temperature_high_enabled": False}
+        targets = get_target_temperatures(device, self.SHARED, HaMode.COOL)
+        assert targets["target_temperature"] == 21.1111
+
+    def test_missing_eco_bound_falls_back_to_shared(self):
+        """Test a missing Eco bound leaves the shared target in place."""
+        device = {"eco": {"mode": "auto-eco"}}
+        targets = get_target_temperatures(device, self.SHARED, HaMode.HEAT)
+        assert targets["target_temperature"] == 21.1111
+
+
+class TestCapturedAutoAway:
+    """The thermostat's state during the 2026-10-22 auto-away (live capture)."""
+
+    DEVICE = {
+        "eco": {"mode": "auto-eco", "touched_by": 1, "mode_update_timestamp": 1792687044},
+        "away_temperature_low": 17.77776,
+        "away_temperature_high": 26.66663,
+        "away_temperature_low_enabled": True,
+        "away_temperature_high_enabled": True,
+        "auto_away_enable": True,
+        "leaf": False,
+    }
+    SHARED = {
+        "target_temperature_type": "heat",
+        "target_temperature": 21.1111,
+        "target_temperature_low": 20,
+        "target_temperature_high": 24,
+        "auto_away": 1,
+        "auto_away_learning": "ready",
+    }
+
+    def test_preset_is_away(self):
+        """Test the preset reads away, not home."""
+        assert get_preset_mode(self.DEVICE, self.SHARED, None) == "away"
+
+    def test_target_is_eco_temperature(self):
+        """Test the published target is 64°F (17.78°C), not the 70°F schedule."""
+        targets = get_target_temperatures(self.DEVICE, self.SHARED, HaMode.HEAT)
+        assert targets["target_temperature"] == 17.77776
+
+    def test_occupancy_reads_away(self):
+        """Test occupancy follows shared.auto_away."""
+        assert is_device_away(self.DEVICE, self.SHARED) is True
+
+    def test_leaf_sensor_unaffected(self):
+        """Test the leaf entity still follows only the leaf flag."""
+        assert is_eco_active(self.DEVICE) is False
+
+
+class TestRawCommandAllowlist:
+    """Tests for parse_raw_command_allowlist and is_raw_command_allowed."""
+
+    def test_star_allows_everything(self):
+        """Test '*' (the old behavior) allows every field."""
+        allowlist = parse_raw_command_allowlist("*")
+        assert allowlist is None
+        assert is_raw_command_allowed("device", "auto_away_reset", allowlist) is True
+
+    def test_none_allows_everything(self):
+        """Test an unset allowlist allows every field."""
+        assert parse_raw_command_allowlist(None) is None
+
+    def test_empty_allows_nothing(self):
+        """Test an empty allowlist rejects every field."""
+        allowlist = parse_raw_command_allowlist("")
+        assert allowlist == frozenset()
+        assert is_raw_command_allowed("device", "eco", allowlist) is False
+
+    def test_listed_field_only(self):
+        """Test only listed bucket.field entries pass."""
+        allowlist = parse_raw_command_allowlist("device.eco")
+        assert is_raw_command_allowed("device", "eco", allowlist) is True
+        assert is_raw_command_allowed("device", "auto_away_reset", allowlist) is False
+        assert is_raw_command_allowed("shared", "eco", allowlist) is False
+
+    def test_comma_string_and_whitespace(self):
+        """Test comma-separated strings with spaces are parsed."""
+        allowlist = parse_raw_command_allowlist(" device.eco , shared.target_temperature ,")
+        assert allowlist == frozenset({"device.eco", "shared.target_temperature"})
+
+    def test_list_value(self):
+        """Test a list value is accepted."""
+        assert parse_raw_command_allowlist(["device.eco"]) == frozenset({"device.eco"})

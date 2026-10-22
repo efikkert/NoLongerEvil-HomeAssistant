@@ -10,6 +10,7 @@ from nolongerevil.lib.consts import (
     HaFanMode,
     HaMode,
     HaPreset,
+    NestEcoMode,
     NestMode,
 )
 
@@ -210,6 +211,86 @@ def get_fan_mode(device_values: dict[str, Any]) -> HaFanMode:
     return HaFanMode.ON if is_fan_on else HaFanMode.AUTO
 
 
+def get_eco_mode(device_values: dict[str, Any]) -> str | None:
+    """Get the device's Eco mode (device.eco.mode).
+
+    The thermostat reports "schedule" (normal), "auto-eco" (its own
+    auto-away, from the motion sensor) or "manual-eco" (user-requested).
+
+    Args:
+        device_values: Device object values
+
+    Returns:
+        Eco mode string, or None if the device has not reported one
+    """
+    eco = device_values.get("eco")
+    if isinstance(eco, dict) and isinstance(eco.get("mode"), str):
+        return eco["mode"]
+    return None
+
+
+def is_eco_mode_active(device_values: dict[str, Any]) -> bool:
+    """Check if the thermostat is holding Eco temperatures (auto or manual).
+
+    Args:
+        device_values: Device object values
+
+    Returns:
+        True when device.eco.mode is auto-eco or manual-eco
+    """
+    return get_eco_mode(device_values) in (NestEcoMode.AUTO, NestEcoMode.MANUAL)
+
+
+def get_target_temperatures(
+    device_values: dict[str, Any],
+    shared_values: dict[str, Any],
+    ha_mode: HaMode,
+) -> dict[str, Any]:
+    """Get the target temperatures the thermostat is actually holding.
+
+    In Eco the thermostat ignores shared.target_temperature* and holds its
+    Eco bounds (device.away_temperature_low/high) instead, so publishing the
+    schedule target would show a setpoint the device is not using. Outside
+    Eco, or when an Eco bound is missing or disabled, the shared targets are
+    returned unchanged.
+
+    Args:
+        device_values: Device object values
+        shared_values: Shared object values
+        ha_mode: Current HA HVAC mode
+
+    Returns:
+        Dict keyed by shared field name (target_temperature,
+        target_temperature_low, target_temperature_high), in Celsius
+    """
+    targets = {
+        key: shared_values.get(key)
+        for key in ("target_temperature", "target_temperature_low", "target_temperature_high")
+    }
+    if not is_eco_mode_active(device_values):
+        return targets
+
+    def eco_bound(field: str) -> Any:
+        if device_values.get(f"{field}_enabled") is False:
+            return None
+        return device_values.get(field)
+
+    eco_low = eco_bound("away_temperature_low")
+    eco_high = eco_bound("away_temperature_high")
+
+    if ha_mode == HaMode.HEAT and eco_low is not None:
+        targets["target_temperature"] = eco_low
+    elif ha_mode == HaMode.COOL and eco_high is not None:
+        targets["target_temperature"] = eco_high
+    elif ha_mode == HaMode.HEAT_COOL:
+        if eco_low is not None:
+            targets["target_temperature_low"] = eco_low
+        if eco_high is not None:
+            targets["target_temperature_high"] = eco_high
+
+    return targets
+
+
 def get_preset_mode(
     device_values: dict[str, Any],
     shared_values: dict[str, Any],
@@ -217,27 +298,30 @@ def get_preset_mode(
 ) -> HaPreset:
     """Get current preset mode.
 
-    Away mode is determined from the structure bucket's manual_eco_all field.
-    We use manual_eco_all instead of away because the firmware's schedule
-    preconditioning reverts auto-eco (from away=true) but respects manual-eco.
+    The device's own Eco state comes first: auto-eco is the thermostat's
+    auto-away (it decided the house is empty), so it shows as AWAY. A
+    structure bucket with manual_eco_all also shows as AWAY, for setups
+    that sync one. manual-eco shows as ECO.
 
     Args:
         device_values: Device object values
         shared_values: Shared object values
-        structure_values: Structure object values (contains authoritative away state)
+        structure_values: Structure object values, if the device syncs one
 
     Returns:
         Preset mode
     """
-    # Check away mode from STRUCTURE bucket (authoritative source)
+    eco_mode = get_eco_mode(device_values)
+
+    # The thermostat's own auto-away. Without this the preset said "home"
+    # while the device held its Eco temperature.
+    if eco_mode == NestEcoMode.AUTO:
+        return HaPreset.AWAY
+
     if structure_values and structure_values.get("manual_eco_all"):
         return HaPreset.AWAY
 
-    # Check eco mode from device eco state.
-    # Only manual-eco counts as the ECO preset. auto-eco is the device's
-    # internal response to structure away=true (already covered above).
-    eco = device_values.get("eco", {})
-    if isinstance(eco, dict) and eco.get("mode") == "manual-eco":
+    if eco_mode == NestEcoMode.MANUAL:
         return HaPreset.ECO
 
     return HaPreset.HOME
@@ -284,20 +368,66 @@ def battery_voltage_to_percent(voltage: float) -> int:
     return int(round(percent))
 
 
-def is_device_away(device_values: dict[str, Any]) -> bool:
+def is_device_away(
+    device_values: dict[str, Any],
+    shared_values: dict[str, Any] | None = None,
+) -> bool:
     """Check if device is in away mode.
+
+    The thermostat reports its auto-away in shared.auto_away (0 = home,
+    non-zero = away; firmware 5.9.4-5 uses 1). device.auto_away and
+    device.away are kept as fallbacks.
 
     Args:
         device_values: Device object values
+        shared_values: Shared object values
 
     Returns:
         True if device is in away mode
     """
-    auto_away = device_values.get("auto_away")
-    if isinstance(auto_away, (int, float)) and auto_away > 0:
-        return True
+    for values in (shared_values or {}, device_values):
+        auto_away = values.get("auto_away")
+        if isinstance(auto_away, (int, float)) and auto_away > 0:
+            return True
 
     return bool(device_values.get("away"))
+
+
+def parse_raw_command_allowlist(value: Any) -> frozenset[str] | None:
+    """Parse the raw MQTT write allowlist.
+
+    Args:
+        value: A list of "<bucket>.<field>" entries, a comma-separated string
+            of them, or "*" to allow every field
+
+    Returns:
+        The allowed entries, or None when every field is allowed
+    """
+    if value is None:
+        return None
+    entries = value.split(",") if isinstance(value, str) else list(value)
+    cleaned = frozenset(str(e).strip() for e in entries if str(e).strip())
+    if "*" in cleaned:
+        return None
+    return cleaned
+
+
+def is_raw_command_allowed(
+    object_type: str,
+    field: str,
+    allowlist: frozenset[str] | None,
+) -> bool:
+    """Check a raw MQTT write against the allowlist.
+
+    Args:
+        object_type: Bucket name (device, shared, ...)
+        field: Field name within the bucket
+        allowlist: Parsed allowlist (None allows everything)
+
+    Returns:
+        True if the write may be applied
+    """
+    return allowlist is None or f"{object_type}.{field}" in allowlist
 
 
 def is_fan_running(shared_values: dict[str, Any]) -> bool:
@@ -313,13 +443,16 @@ def is_fan_running(shared_values: dict[str, Any]) -> bool:
 
 
 def is_eco_active(device_values: dict[str, Any]) -> bool:
-    """Check if eco/leaf mode is active.
+    """Check if the leaf is showing.
+
+    This is the energy-saving leaf icon, not Eco mode; for Eco use
+    is_eco_mode_active().
 
     Args:
         device_values: Device object values
 
     Returns:
-        True if eco mode is active
+        True if the leaf is active
     """
     eco = device_values.get("eco", {})
     if isinstance(eco, dict) and eco.get("leaf"):

@@ -12,6 +12,7 @@ Supported commands:
 - set_mode:           HVAC mode (off/heat/cool/heat-cool/emergency) → shared bucket
                       "eco" is rejected here; use set_away instead
 - set_away:           Eco mode via manual_eco_all → structure bucket
+- set_eco_mode:       Eco mode (schedule/manual-eco) via device.eco → device bucket
 - set_fan:            Fan timer (on/auto/duration) → device bucket
 - set_eco_temperatures: Eco high/low bounds → device bucket
 - set_schedule:       Full weekly schedule replacement (ver 2) → schedule bucket
@@ -20,7 +21,7 @@ Supported commands:
 
 Bucket routing (COMMAND_OBJECT_KEYS):
 - shared.{serial}:     temperature, mode, schedule_mode
-- device.{serial}:     fan, eco temps, whitelisted device settings
+- device.{serial}:     fan, eco mode, eco temps, whitelisted device settings
 - structure.{id}:      manual_eco_all, manual_eco_timestamp
 - schedule.{serial}:   full schedule (replacement, not merge)
 
@@ -35,7 +36,7 @@ from typing import Any
 
 from aiohttp import web
 
-from nolongerevil.lib.consts import API_MODE_TO_NEST, ApiMode
+from nolongerevil.lib.consts import API_MODE_TO_NEST, ApiMode, NestEcoMode
 from nolongerevil.lib.logger import get_logger
 from nolongerevil.lib.types import DeviceObject
 from nolongerevil.services.device_state_service import DeviceStateService
@@ -178,6 +179,50 @@ async def set_away(
     return {
         "manual_eco_all": value,
         "manual_eco_timestamp": int(time.time()),
+    }
+
+
+# The value the Nest cloud wrote for user-initiated Eco changes (an app or
+# web client); the thermostat writes 1 for its own.
+ECO_TOUCHED_BY_USER = 4
+SETTABLE_ECO_MODES = {NestEcoMode.SCHEDULE, NestEcoMode.MANUAL}
+
+
+async def set_eco_mode(
+    _state_service: DeviceStateService,
+    _serial: str,
+    value: Any,
+) -> dict[str, Any]:
+    """Set Eco mode directly in the device bucket.
+
+    Writes device.eco the way the Nest cloud did: "schedule" ends Eco,
+    including the thermostat's own auto-eco, and "manual-eco" starts it.
+    Unlike set_away this needs no structure bucket, which some devices
+    never sync. As with manual_eco_timestamp, the firmware ignores a
+    mode_update_timestamp more than 600 seconds off its clock.
+
+    Args:
+        _state_service: Device state service (unused)
+        _serial: Device serial (unused)
+        value: "schedule" or "manual-eco"
+
+    Returns:
+        Updated values (for device object)
+
+    Raises:
+        CommandError: If value is not a settable Eco mode
+    """
+    if value not in SETTABLE_ECO_MODES:
+        raise CommandError(
+            f"Invalid eco mode: {value!r}. Use one of: {', '.join(sorted(SETTABLE_ECO_MODES))}"
+        )
+
+    return {
+        "eco": {
+            "mode": str(value),
+            "touched_by": ECO_TOUCHED_BY_USER,
+            "mode_update_timestamp": int(time.time()),
+        }
     }
 
 
@@ -458,6 +503,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "set_temperature": set_temperature,
     "set_mode": set_mode,
     "set_away": set_away,
+    "set_eco_mode": set_eco_mode,
     "set_fan": set_fan,
     "set_eco_temperatures": set_eco_temperatures,
     "set_schedule": set_schedule,
@@ -470,6 +516,7 @@ COMMAND_OBJECT_KEYS: dict[str, str] = {
     "set_temperature": "shared",
     "set_mode": "shared",
     "set_away": "structure",
+    "set_eco_mode": "device",
     "set_fan": "device",
     "set_eco_temperatures": "device",
     "set_schedule": "schedule",

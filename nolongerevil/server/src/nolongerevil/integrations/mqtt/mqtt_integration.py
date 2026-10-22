@@ -19,9 +19,16 @@ Inbound (MQTT → device):
   subscription_manager.notify_all_subscribers()
 
 Eco mode:
-- HA "eco" preset maps to set_away(True) → manual_eco_all in structure bucket
-- Uses manual_eco_all instead of away because the firmware's schedule
-  preconditioning reverts auto-eco but respects manual-eco.
+- The preset follows the device's own Eco state (device.eco.mode):
+  auto-eco (the thermostat's auto-away) → "away", manual-eco → "eco",
+  schedule → "home". A structure bucket's manual_eco_all also reads "away".
+- Preset commands write device.eco via set_eco_mode: "home" → schedule (ends
+  any Eco, including auto-eco), "away"/"eco" → manual-eco.
+- While in Eco the published target is the Eco bound the device is holding,
+  and setting a temperature ends Eco first so the new target takes effect.
+
+Raw writes are limited to rawCommandAllowlist ("<bucket>.<field>" entries,
+or "*" for every field, the old behavior).
 """
 
 import asyncio
@@ -43,12 +50,17 @@ from nolongerevil.integrations.mqtt.consts import (
 from nolongerevil.integrations.mqtt.helpers import (
     battery_voltage_to_percent,
     derive_hvac_action,
+    get_eco_mode,
     get_fan_mode,
     get_preset_mode,
+    get_target_temperatures,
     is_device_away,
     is_eco_active,
+    is_eco_mode_active,
     is_fan_running,
+    is_raw_command_allowed,
     nest_mode_to_ha,
+    parse_raw_command_allowlist,
 )
 from nolongerevil.integrations.mqtt.home_assistant_discovery import (
     get_all_discovery_configs,
@@ -59,7 +71,7 @@ from nolongerevil.integrations.mqtt.topic_builder import (
     build_state_topic,
     parse_object_key,
 )
-from nolongerevil.lib.consts import HaPreset
+from nolongerevil.lib.consts import HaPreset, NestEcoMode
 from nolongerevil.lib.logger import get_logger
 from nolongerevil.lib.types import DeviceStateChange, IntegrationConfig
 from nolongerevil.routes.control.command import CommandError, execute_command
@@ -103,6 +115,9 @@ class MqttIntegration(BaseIntegration):
         self._password = self.get_config_value("password")
         self._ha_discovery = self.get_config_value("homeAssistantDiscovery", False)
         self._publish_raw = self.get_config_value("publishRaw", True)
+        self._raw_command_allowlist = parse_raw_command_allowlist(
+            self.get_config_value("rawCommandAllowlist", "*")
+        )
 
     async def initialize(self) -> None:
         """Initialize the MQTT connection."""
@@ -185,8 +200,8 @@ class MqttIntegration(BaseIntegration):
         """Subscribe to command topics."""
         prefix = self._topic_prefix
 
-        # Raw command topics
-        if self._publish_raw:
+        # Raw command topics (skipped when the allowlist is empty)
+        if self._publish_raw and self._raw_command_allowlist != frozenset():
             await client.subscribe(f"{prefix}/+/+/+/set")
             logger.debug(f"Subscribed to {prefix}/+/+/+/set")
 
@@ -256,6 +271,7 @@ class MqttIntegration(BaseIntegration):
 
             elif command == "target_temperature":
                 temp = float(payload)
+                await self._end_eco_for_setpoint(serial, device_obj.value)
                 await execute_command(
                     self._state_service,
                     self._subscription_manager,
@@ -266,6 +282,7 @@ class MqttIntegration(BaseIntegration):
 
             elif command == "target_temperature_low":
                 temp = float(payload)
+                await self._end_eco_for_setpoint(serial, device_obj.value)
                 await execute_command(
                     self._state_service,
                     self._subscription_manager,
@@ -276,6 +293,7 @@ class MqttIntegration(BaseIntegration):
 
             elif command == "target_temperature_high":
                 temp = float(payload)
+                await self._end_eco_for_setpoint(serial, device_obj.value)
                 await execute_command(
                     self._state_service,
                     self._subscription_manager,
@@ -294,30 +312,20 @@ class MqttIntegration(BaseIntegration):
                 )
 
             elif command == "preset":
-                if payload.lower() == HaPreset.AWAY:
-                    await execute_command(
-                        self._state_service,
-                        self._subscription_manager,
-                        serial,
-                        "set_away",
-                        True,
-                    )
-                elif payload.lower() == HaPreset.HOME:
-                    await execute_command(
-                        self._state_service,
-                        self._subscription_manager,
-                        serial,
-                        "set_away",
-                        False,
-                    )
-                elif payload.lower() == HaPreset.ECO:
-                    await execute_command(
-                        self._state_service,
-                        self._subscription_manager,
-                        serial,
-                        "set_away",
-                        True,
-                    )
+                preset = payload.lower()
+                if preset == HaPreset.HOME:
+                    eco_mode = NestEcoMode.SCHEDULE
+                elif preset in (HaPreset.AWAY, HaPreset.ECO):
+                    eco_mode = NestEcoMode.MANUAL
+                else:
+                    raise CommandError(f"Unknown preset: {payload}")
+                await execute_command(
+                    self._state_service,
+                    self._subscription_manager,
+                    serial,
+                    "set_eco_mode",
+                    eco_mode,
+                )
 
             elif command == "fan_duration":
                 # Store the fan duration preference
@@ -353,6 +361,23 @@ class MqttIntegration(BaseIntegration):
         if self._ha_discovery and self._active_client:
             await self._publish_ha_state(self._active_client, serial)
 
+    async def _end_eco_for_setpoint(self, serial: str, device_values: dict[str, Any]) -> None:
+        """End Eco before a setpoint change, so the new target takes effect.
+
+        In Eco the thermostat ignores shared.target_temperature*, so a
+        setpoint change alone would be silently overridden by the Eco bound.
+        """
+        if not is_eco_mode_active(device_values or {}) or not self._subscription_manager:
+            return
+        logger.info(f"Ending Eco for {serial} before setpoint change")
+        await execute_command(
+            self._state_service,
+            self._subscription_manager,
+            serial,
+            "set_eco_mode",
+            NestEcoMode.SCHEDULE,
+        )
+
     async def _handle_raw_command(self, topic: str, payload: str) -> None:
         """Handle raw MQTT command."""
         prefix = self._topic_prefix
@@ -362,6 +387,12 @@ class MqttIntegration(BaseIntegration):
             return
 
         serial, object_type, field = match.groups()
+
+        if not is_raw_command_allowed(object_type, field, self._raw_command_allowlist):
+            logger.warning(
+                f"Raw Command rejected (not in rawCommandAllowlist): {serial}/{object_type}.{field}"
+            )
+            return
 
         # Parse value
         value: Any = payload
@@ -546,9 +577,10 @@ class MqttIntegration(BaseIntegration):
             if suffix not in allowed_suffixes:
                 await client.publish(f"{prefix}/{serial}/ha/{suffix}", "", retain=True)
 
-        # Publish allowed temperature topics
+        # Publish allowed temperature topics (the Eco bound while in Eco)
+        targets = get_target_temperatures(device_values, shared_values, ha_mode)
         for topic in allowed_topics:
-            value = shared_values.get(topic.topic_suffix)
+            value = targets.get(topic.topic_suffix)
             if value is not None:
                 await client.publish(
                     f"{prefix}/{serial}/ha/{topic.topic_suffix}",
@@ -581,7 +613,7 @@ class MqttIntegration(BaseIntegration):
                 retain=True,
             )
 
-        # Preset mode (requires structure bucket for authoritative away state)
+        # Preset mode (device Eco state first; structure bucket if present)
         structure_values = self._get_structure_values(serial)
         preset = get_preset_mode(device_values, shared_values, structure_values)
         await client.publish(
@@ -589,6 +621,15 @@ class MqttIntegration(BaseIntegration):
             preset,
             retain=True,
         )
+
+        # Eco mode (schedule / auto-eco / manual-eco)
+        eco_mode = get_eco_mode(device_values)
+        if eco_mode is not None:
+            await client.publish(
+                f"{prefix}/{serial}/ha/eco_mode",
+                eco_mode,
+                retain=True,
+            )
 
         # Outdoor temperature
         outdoor_temp = (
@@ -603,8 +644,8 @@ class MqttIntegration(BaseIntegration):
                 retain=True,
             )
 
-        # Occupancy
-        is_away = is_device_away(device_values)
+        # Occupancy (the thermostat's auto-away)
+        is_away = is_device_away(device_values, shared_values)
         await client.publish(
             f"{prefix}/{serial}/ha/occupancy",
             HaPreset.AWAY if is_away else HaPreset.HOME,
@@ -673,10 +714,11 @@ class MqttIntegration(BaseIntegration):
             except (ValueError, TypeError):
                 pass
 
-        # Time to target (convert from epoch timestamp to minutes remaining)
-        # Skip if 0 (meaning thermostat has reached target or not actively heating/cooling)
+        # Time to target (convert from epoch timestamp to minutes remaining).
+        # 0 means the target is reached or the system is idle; it publishes as
+        # 0 minutes rather than being skipped, which left the last value stuck.
         time_to_target = device_values.get("time_to_target")
-        if time_to_target is not None and time_to_target != 0:
+        if time_to_target is not None:
             try:
                 target_timestamp = int(time_to_target)
                 now_seconds = int(time.time())

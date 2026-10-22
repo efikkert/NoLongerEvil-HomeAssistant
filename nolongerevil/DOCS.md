@@ -38,6 +38,16 @@ How long device pairing codes remain valid. Default is 3600 seconds (1 hour).
 
 Enable verbose logging for troubleshooting device communication issues. Logs are stored in `/data/debug-logs/`.
 
+### raw_command_allowlist
+
+Comma-separated `<bucket>.<field>` entries that raw MQTT writes (`<prefix>/<serial>/<bucket>/<field>/set`) may change. Default `device.eco`. Use `*` to allow every field (the old behavior), or leave it empty to turn raw writes off. The climate entity's own controls (mode, temperature, preset, fan) don't use raw writes and work either way.
+
+## Eco and presets
+
+- The preset reads **away** while the thermostat is in its own auto-away (`auto-eco`), **eco** in manual Eco, and **home** otherwise.
+- Choosing **home** ends any Eco. Choosing **away** or **eco** starts manual Eco, which stays on until it's ended.
+- During Eco the target shows the Eco temperature the thermostat is holding. Setting a temperature ends Eco first.
+
 ## Pairing a Device
 
 1. Open the add-on Web UI
