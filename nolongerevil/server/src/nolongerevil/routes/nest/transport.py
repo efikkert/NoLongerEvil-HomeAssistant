@@ -380,6 +380,9 @@ async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse
         object_timestamp = client_obj.get("object_timestamp", 0)
         value = client_obj.get("value")
 
+        if object_timestamp:
+            subscription_manager.confirm_from_subscribe(serial, object_key, object_timestamp)
+
         # Get current server state
         server_obj = state_service.get_object(serial, object_key)
 
@@ -826,6 +829,7 @@ async def handle_transport_put(request: web.Request) -> web.Response:
         return web.Response(text="Invalid request: objects array required", status=400)
 
     state_service: DeviceStateService = request.app["state_service"]
+    subscription_manager: SubscriptionManager | None = request.app.get("subscription_manager")
 
     weave_device_id = extract_weave_device_id(request)
     response_objects: list[dict[str, Any]] = []
@@ -859,10 +863,15 @@ async def handle_transport_put(request: web.Request) -> web.Response:
                     f"if_object_revision={if_rev} != server_revision={server_rev}, "
                     f"skipping merge (device will retry with updated revision)"
                 )
+                conflict_ts = server_obj.object_timestamp if server_obj else 0
+                if subscription_manager is not None:
+                    pending_ts = subscription_manager.unconfirmed_timestamp(serial, object_key)
+                    if pending_ts is not None and pending_ts <= conflict_ts:
+                        conflict_ts = pending_ts - 1
                 response_objects.append(
                     {
                         "object_revision": server_obj.object_revision if server_obj else 0,
-                        "object_timestamp": server_obj.object_timestamp if server_obj else 0,
+                        "object_timestamp": conflict_ts,
                         "object_key": object_key,
                     }
                 )
@@ -924,6 +933,20 @@ async def handle_transport_put(request: web.Request) -> web.Response:
             "object_timestamp": new_obj.object_timestamp,
             "object_key": new_obj.object_key,
         }
+
+        # A server change to this bucket that the device hasn't confirmed:
+        # hand back a timestamp just before it, so the device still looks
+        # behind and the next subscribe re-sends the bucket with its values.
+        # Returning the new timestamp would mark the device up to date and
+        # lose the change for good (see SubscriptionManager.note_server_change).
+        if subscription_manager is not None:
+            pending_ts = subscription_manager.unconfirmed_timestamp(serial, object_key)
+            if pending_ts is not None and pending_ts <= new_obj.object_timestamp:
+                response_obj["object_timestamp"] = pending_ts - 1
+                logger.info(
+                    f"PUT: {object_key} has an unconfirmed server change; "
+                    f"holding the device's timestamp back so it is re-sent"
+                )
 
         response_objects.append(response_obj)
 

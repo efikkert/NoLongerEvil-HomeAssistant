@@ -2,7 +2,7 @@
 name: "NoLongerEvil (patched)"
 description: "NLE Nest API with Eco and auto-away fixes (fork of NoLongerEvil HomeAssistant)"
 url: "https://github.com/efikkert/NoLongerEvil-HomeAssistant"
-version: "0.0.8.1"
+version: "0.0.8.2"
 slug: "nolongerevil"
 init: false
 hassio_api: true

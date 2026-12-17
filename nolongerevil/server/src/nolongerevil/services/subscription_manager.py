@@ -56,6 +56,10 @@ class SubscriptionManager:
         self._long_poll_subscriptions: dict[str, dict[str, LongPollSubscription]] = {}
         self._last_subscription_end: dict[str, float] = {}  # serial -> timestamp
         self._pending_pushes: dict[str, list[dict[str, Any]]] = {}
+        # Server-originated changes the device has not confirmed yet:
+        # (serial, object_key) -> object_timestamp of the newest such change.
+        # See note_server_change() for why this exists.
+        self._unconfirmed: dict[tuple[str, str], int] = {}
         self._lock = asyncio.Lock()
 
     # ========== Long-Poll Subscription Methods ==========
@@ -258,9 +262,59 @@ class SubscriptionManager:
         if not updated_objects:
             return 0
 
+        for obj in updated_objects:
+            if isinstance(obj, DeviceObject):
+                self.note_server_change(serial, obj.object_key, obj.object_timestamp)
+            else:
+                self.note_server_change(
+                    serial, obj.get("object_key", ""), obj.get("object_timestamp", 0)
+                )
+
         if isinstance(updated_objects[0], DeviceObject):
             return await self.notify_subscribers_with_objects(serial, updated_objects)  # type: ignore
         return await self.notify_subscribers_with_dicts(serial, updated_objects)  # type: ignore
+
+    # ========== Undelivered server changes ==========
+    #
+    # A server-side change (a command from HA) is pushed down the long-poll.
+    # That push can be lost: the connection may be dead, or no subscription
+    # may be open at that moment. The subscribe path would normally re-send
+    # it, because the server's timestamp is newer than the device's. But if
+    # the device PUTs a delta (current temperature, heater state) first, the
+    # PUT bumps the bucket timestamp and returns it without values, so the
+    # device records the newer timestamp while still holding its old values.
+    # From then on the timestamps match and the change is never re-sent.
+    # On 2026-12-16 that left a Nest heating to 72 for three hours while the
+    # server and Home Assistant showed 68.
+    #
+    # So each server change is remembered until the device proves it has it,
+    # and PUT responses hand back a timestamp just before the change while it
+    # is unconfirmed, which keeps the subscribe path re-sending it.
+
+    def note_server_change(self, serial: str, object_key: str, object_timestamp: int) -> None:
+        """Record a server-originated change that must reach the device."""
+        if not object_key or not object_timestamp:
+            return
+        key = (serial, object_key)
+        if object_timestamp > self._unconfirmed.get(key, 0):
+            self._unconfirmed[key] = object_timestamp
+
+    def unconfirmed_timestamp(self, serial: str, object_key: str) -> int | None:
+        """Timestamp of an unconfirmed server change to this bucket, if any."""
+        return self._unconfirmed.get((serial, object_key))
+
+    def confirm_from_subscribe(self, serial: str, object_key: str, client_timestamp: int) -> None:
+        """Clear an unconfirmed change once the device subscribes at or past it.
+
+        While a change is unconfirmed, PUT responses never give the device a
+        timestamp at or past it, so a device that reports one got it from a
+        subscribe push, which carries the values.
+        """
+        key = (serial, object_key)
+        pending_ts = self._unconfirmed.get(key)
+        if pending_ts is not None and client_timestamp >= pending_ts:
+            del self._unconfirmed[key]
+            logger.info(f"Device {serial} confirmed server change to {object_key}")
 
     # ========== Utility Methods ==========
 

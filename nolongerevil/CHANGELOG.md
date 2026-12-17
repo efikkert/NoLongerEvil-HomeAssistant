@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.0.8.2] - Dec 17, 2026 (efikkert fork)
+
+### A setpoint from Home Assistant can no longer be silently lost
+
+On 2026-12-16 HA set the Nest back from 72°F to 68°F. The server and HA showed 68, but the thermostat kept heating to 72 for three hours. The push to the device was lost, and the device's next PUT then marked it up to date: the PUT reply carries only a timestamp, newer than the command's. After that every subscribe saw matching timestamps, so the command was never re-sent.
+
+### Fixed
+
+- **Server changes are tracked until the device confirms them.** Every change pushed to a device (commands from MQTT or the control API) is remembered per bucket. It clears when the device subscribes with a timestamp at or past it, which it can only get from a push carrying the values.
+- **While a change is unconfirmed, PUT replies hold the device's timestamp back** to just before it, including on CAS conflicts. The device still looks behind, so its next subscribe (within about 5 minutes) receives the bucket with the change. A lost push now delays a setpoint by minutes instead of dropping it.
+- A newer change made on the device itself still wins, and confirms.
+- Logs `holding the device's timestamp back` when this happens and `confirmed server change` when it clears.
+
+### Tests
+
+- `tests/test_lost_setpoint.py` replays the Dec 16 sequence; it fails on 0.0.8.1.
+
+---
+
 ## [0.0.8.1] - Oct 22, 2026 (efikkert fork)
 
 ### Eco and auto-away show up in Home Assistant
